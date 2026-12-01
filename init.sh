@@ -13,6 +13,7 @@ HAS_IPV6=0
 HAS_ZRAM=0
 MEM_MB=0
 SWAP_MB=0
+CPU_CORES=1
 VIRT_TYPE=""
 VIRT_LABEL="物理机/VM"
 SYSCTL_TARGET=""
@@ -548,13 +549,43 @@ is_loadable_mod() {
     ! is_builtin_mod "$mod" && command -v modinfo >/dev/null 2>&1 && modinfo -n "$mod" >/dev/null 2>&1
 }
 
-get_default_net_iface() {
+get_default_net_ifaces() {
+    local -A seen=()
+    local -a devs=()
     local dev=""
-    dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-    if [ -z "$dev" ]; then
-        dev="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    while IFS= read -r dev; do
+        [ -n "$dev" ] || continue
+        [ "$dev" = "lo" ] && continue
+        if [ -z "${seen[$dev]:-}" ]; then
+            seen["$dev"]=1
+            devs+=("$dev")
+        fi
+    done < <(
+        {
+            ip -4 route show default 2>/dev/null
+            ip -6 route show default 2>/dev/null
+        } | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1)}}'
+    )
+    if [ "${#devs[@]}" -eq 0 ]; then
+        while IFS= read -r dev; do
+            [ -n "$dev" ] || continue
+            case "$dev" in lo|wg*|tun*|tap*|docker*|br-*|veth*) continue ;; esac
+            if [ -z "${seen[$dev]:-}" ]; then
+                seen["$dev"]=1
+                devs+=("$dev")
+            fi
+        done < <(
+            {
+                ip -4 -o addr show scope global 2>/dev/null
+                ip -6 -o addr show scope global 2>/dev/null
+            } | awk '{print $2}' | sed 's/@.*$//'
+        )
     fi
-    printf '%s' "$dev"
+    [ "${#devs[@]}" -gt 0 ] && printf '%s\n' "${devs[@]}"
+}
+
+get_default_net_iface() {
+    get_default_net_ifaces | awk 'NR==1{print; exit}'
 }
 
 get_live_nic_qdisc() {
@@ -893,6 +924,8 @@ detect_system_info() {
 
     MEM_MB="$(awk '/^MemTotal:/ {printf "%d", int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
     SWAP_MB="$(awk '/^SwapTotal:/ {printf "%d", int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+    CPU_CORES="$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+    [[ "$CPU_CORES" =~ ^[0-9]+$ ]] && [ "$CPU_CORES" -ge 1 ] || CPU_CORES=1
     if grep -q 'zram' /proc/swaps 2>/dev/null; then
         HAS_ZRAM=1
     fi
@@ -953,7 +986,7 @@ print_detection_summary() {
     hr
     echo -e "  ${C_DIM}系统:${C_RST} ${C_BWHT}${OS_PRETTY}${C_RST}"
     echo -e "  ${C_DIM}内核:${C_RST} $(uname -r)"
-    echo -e "  ${C_DIM}主机:${C_RST} ${host_now} · ${VIRT_LABEL}"
+    echo -e "  ${C_DIM}主机:${C_RST} ${host_now} · ${VIRT_LABEL} · ${CPU_CORES}核"
     echo -e "  ${C_DIM}内存:${C_RST} ${MEM_MB} MB${mem_note}"
     echo -e "  ${C_DIM}磁盘:${C_RST} ${disk_info}"
     echo -e "  ${C_DIM}网管:${C_RST} ${NET_MANAGERS[*]}"
@@ -1994,17 +2027,19 @@ configure_bbr_fq() {
     fi
 
     local def_dev="" cur_root_qdisc="" ph=""
-    def_dev="$(get_default_net_iface)"
-    if [ -n "$def_dev" ] && [ -n "$chosen_qdisc" ] && command -v tc >/dev/null 2>&1; then
-        cur_root_qdisc="$(tc qdisc show dev "$def_dev" 2>/dev/null | awk '/root/{print $2; exit}')"
-        if [ "$cur_root_qdisc" = "mq" ]; then
-            while IFS= read -r ph; do
-                [ -n "$ph" ] || continue
-                tc qdisc replace dev "$def_dev" parent "$ph" "$chosen_qdisc" >/dev/null 2>&1 || true
-            done < <(tc qdisc show dev "$def_dev" 2>/dev/null | awk -v q="$chosen_qdisc" '!/root/ && /parent / && $2 != q {for(i=1;i<=NF;i++) if($i=="parent"){print $(i+1)}}' | sort -u || true)
-        elif [ -n "$cur_root_qdisc" ] && [ "$cur_root_qdisc" != "$chosen_qdisc" ] && [ "$cur_root_qdisc" != "noqueue" ]; then
-            tc qdisc replace dev "$def_dev" root "$chosen_qdisc" >/dev/null 2>&1 || true
-        fi
+    if [ -n "$chosen_qdisc" ] && command -v tc >/dev/null 2>&1; then
+        while IFS= read -r def_dev; do
+            [ -n "$def_dev" ] || continue
+            cur_root_qdisc="$(tc qdisc show dev "$def_dev" 2>/dev/null | awk '/root/{print $2; exit}')"
+            if [ "$cur_root_qdisc" = "mq" ]; then
+                while IFS= read -r ph; do
+                    [ -n "$ph" ] || continue
+                    tc qdisc replace dev "$def_dev" parent "$ph" "$chosen_qdisc" >/dev/null 2>&1 || true
+                done < <(tc qdisc show dev "$def_dev" 2>/dev/null | awk -v q="$chosen_qdisc" '!/root/ && !/ingress|clsact/ && /parent / && $2 != q {for(i=1;i<=NF;i++) if($i=="parent"){print $(i+1)}}' | sort -u || true)
+            elif [ -n "$cur_root_qdisc" ] && [ "$cur_root_qdisc" != "$chosen_qdisc" ] && [ "$cur_root_qdisc" != "noqueue" ]; then
+                tc qdisc replace dev "$def_dev" root "$chosen_qdisc" >/dev/null 2>&1 || true
+            fi
+        done < <(get_default_net_ifaces)
     fi
 
     local target_real="" sf="" sf_real=""
@@ -2062,72 +2097,219 @@ apply_sysctl_optimizations() {
         return 0
     fi
 
-    local syn_backlog=4096 sock_max=16777216 tcp_max=16777216 tcp_wmem_def=65536
-    local notsent_lowat=131072 udp_min=16384 inotify_watches=524288 default_buf=262144
+    if [ "$IS_CONTAINER" -eq 0 ] && [ ! -e /proc/sys/net/netfilter/nf_conntrack_max ]; then
+        modprobe nf_conntrack >/dev/null 2>&1 || true
+    fi
+    if [ -e /proc/sys/net/netfilter/nf_conntrack_max ] && [ -w /proc/sys/net/netfilter/nf_conntrack_max ]; then
+        if is_loadable_mod nf_conntrack; then
+            if ensure_module_line "$MODULES_TARGET" "nf_conntrack"; then
+                INITRAMFS_DIRTY=1
+            fi
+        fi
+    fi
+
+    local sock_max=67108864 tcp_max=67108864 tcp_rmem_def=524288 tcp_wmem_def=262144
+    local default_rbuf=2097152 default_wbuf=4194304 optmem_max=2097152
+    local udp_rmin=65536 udp_wmin=131072 notsent_lowat=131072
+    local netdev_backlog=65536 syn_backlog=16384 somaxconn=32768
+    local tw_buckets=131072 max_orphans=65536
+    local conntrack_max=262144 conntrack_buckets=65536
+    local dirty_bg_bytes=33554432 dirty_bytes=134217728 min_free_kb=32768
+    local inotify_watches=524288
+
     if [ "$MEM_MB" -gt 0 ] && [ "$MEM_MB" -lt 768 ]; then
-        syn_backlog=1024
-        sock_max=4194304
-        tcp_max=4194304
-        tcp_wmem_def=16384
-        notsent_lowat=65536
-        udp_min=8192
-        inotify_watches=131072
-        default_buf=212992
-    elif [ "$MEM_MB" -ge 3584 ]; then
-        syn_backlog=8192
-        sock_max=67108864
-        tcp_max=33554432
-    elif [ "$MEM_MB" -ge 1536 ]; then
-        syn_backlog=8192
         sock_max=33554432
         tcp_max=33554432
+        tcp_rmem_def=262144
+        tcp_wmem_def=262144
+        default_rbuf=1048576
+        default_wbuf=2097152
+        optmem_max=1048576
+        udp_rmin=32768
+        udp_wmin=65536
+        notsent_lowat=65536
+        netdev_backlog=16384
+        syn_backlog=4096
+        somaxconn=8192
+        tw_buckets=65536
+        max_orphans=32768
+        conntrack_max=131072
+        conntrack_buckets=32768
+        dirty_bg_bytes=16777216
+        dirty_bytes=67108864
+        min_free_kb=16384
+        inotify_watches=262144
+    elif [ "$MEM_MB" -ge 3584 ]; then
+        sock_max=134217728
+        tcp_max=134217728
+        tcp_rmem_def=524288
+        tcp_wmem_def=524288
+        default_rbuf=4194304
+        default_wbuf=8388608
+        optmem_max=4194304
+        udp_rmin=65536
+        udp_wmin=131072
+        notsent_lowat=262144
+        netdev_backlog=65536
+        syn_backlog=32768
+        somaxconn=65535
+        tw_buckets=524288
+        max_orphans=262144
+        conntrack_max=524288
+        conntrack_buckets=131072
+        dirty_bg_bytes=33554432
+        dirty_bytes=134217728
+        min_free_kb=65536
+        if [ "$MEM_MB" -ge 7680 ]; then
+            conntrack_max=1048576
+            conntrack_buckets=262144
+        fi
+    elif [ "$MEM_MB" -ge 1536 ]; then
+        sock_max=134217728
+        tcp_max=67108864
+        tcp_rmem_def=524288
+        tcp_wmem_def=262144
+        default_rbuf=2097152
+        default_wbuf=4194304
+        optmem_max=2097152
+        udp_rmin=65536
+        udp_wmin=131072
+        notsent_lowat=262144
+        netdev_backlog=65536
+        syn_backlog=16384
+        somaxconn=32768
+        tw_buckets=262144
+        max_orphans=131072
+        conntrack_max=524288
+        conntrack_buckets=131072
+        dirty_bg_bytes=33554432
+        dirty_bytes=134217728
+        min_free_kb=49152
+    fi
+
+    local netdev_budget=600 netdev_budget_usecs=8000
+    if [ "$CPU_CORES" -ge 4 ]; then
+        netdev_budget=1200
+        netdev_budget_usecs=12000
     fi
 
     local -a sysctl_pairs=(
-        "net.core.netdev_max_backlog=4096"
+        "net.core.netdev_max_backlog=${netdev_backlog}"
+        "net.core.netdev_budget=${netdev_budget}"
+        "net.core.netdev_budget_usecs=${netdev_budget_usecs}"
+        "net.core.dev_weight=128"
         "net.core.rmem_max=${sock_max}"
         "net.core.wmem_max=${sock_max}"
-        "net.ipv4.tcp_rmem=4096 131072 ${tcp_max}"
+        "net.ipv4.tcp_rmem=4096 ${tcp_rmem_def} ${tcp_max}"
         "net.ipv4.tcp_wmem=4096 ${tcp_wmem_def} ${tcp_max}"
-        "net.ipv4.udp_rmem_min=${udp_min}"
-        "net.ipv4.udp_wmem_min=${udp_min}"
-        "net.ipv4.tcp_max_syn_backlog=${syn_backlog}"
-        "net.ipv4.ip_local_port_range=10000 65535"
-        "net.ipv4.tcp_fastopen=3"
+        "net.ipv4.tcp_moderate_rcvbuf=1"
+        "net.ipv4.tcp_shrink_window=1"
+        "net.ipv4.udp_rmem_min=${udp_rmin}"
+        "net.ipv4.udp_wmem_min=${udp_wmin}"
+        "net.ipv4.tcp_timestamps=1"
+        "net.ipv4.tcp_sack=1"
+        "net.ipv4.tcp_dsack=1"
+        "net.ipv4.tcp_window_scaling=1"
+        "net.ipv4.tcp_recovery=1"
+        "net.ipv4.tcp_early_retrans=3"
+        "net.ipv4.tcp_frto=2"
+        "net.ipv4.tcp_reordering=6"
         "net.ipv4.tcp_mtu_probing=1"
+        "net.ipv4.tcp_mtu_probe_floor=1024"
+        "net.ipv4.tcp_base_mss=1280"
         "net.ipv4.tcp_slow_start_after_idle=0"
+        "net.ipv4.tcp_autocorking=1"
+        "net.ipv4.tcp_ecn=2"
+        "net.ipv4.tcp_ecn_fallback=1"
+        "net.ipv4.tcp_no_metrics_save=1"
+        "net.ipv4.tcp_thin_linear_timeouts=1"
         "net.ipv4.tcp_notsent_lowat=${notsent_lowat}"
-        "net.ipv4.tcp_fin_timeout=30"
-        "net.ipv4.tcp_keepalive_time=600"
-        "net.ipv4.tcp_keepalive_intvl=30"
-        "net.ipv4.tcp_keepalive_probes=3"
-        "net.ipv4.tcp_rfc1337=1"
+        "net.ipv4.ip_forward=1"
+        "net.ipv6.conf.all.accept_ra=2"
+        "net.ipv6.conf.default.accept_ra=2"
+        "net.ipv6.conf.all.forwarding=1"
+        "net.ipv6.conf.default.forwarding=1"
+        "net.ipv4.conf.all.rp_filter=2"
+        "net.ipv4.conf.default.rp_filter=2"
         "net.ipv4.conf.all.accept_redirects=0"
         "net.ipv4.conf.default.accept_redirects=0"
         "net.ipv4.conf.all.send_redirects=0"
         "net.ipv4.conf.default.send_redirects=0"
         "net.ipv6.conf.all.accept_redirects=0"
         "net.ipv6.conf.default.accept_redirects=0"
+        "net.ipv4.tcp_max_syn_backlog=${syn_backlog}"
+        "net.ipv4.tcp_max_tw_buckets=${tw_buckets}"
+        "net.ipv4.tcp_max_orphans=${max_orphans}"
+        "net.ipv4.ip_local_port_range=10000 65535"
+        "net.ipv4.tcp_fastopen=3"
+        "net.ipv4.tcp_syncookies=1"
+        "net.ipv4.tcp_tw_reuse=1"
+        "net.ipv4.tcp_fin_timeout=10"
+        "net.ipv4.tcp_syn_retries=3"
+        "net.ipv4.tcp_synack_retries=3"
+        "net.ipv4.tcp_retries2=8"
+        "net.ipv4.tcp_orphan_retries=1"
+        "net.ipv4.tcp_keepalive_time=300"
+        "net.ipv4.tcp_keepalive_intvl=15"
+        "net.ipv4.tcp_keepalive_probes=3"
+        "net.ipv4.tcp_rfc1337=1"
+        "net.netfilter.nf_conntrack_max=${conntrack_max}"
+        "net.netfilter.nf_conntrack_tcp_be_liberal=1"
+        "net.netfilter.nf_conntrack_tcp_timeout_established=1800"
+        "net.netfilter.nf_conntrack_tcp_timeout_time_wait=15"
+        "net.netfilter.nf_conntrack_tcp_timeout_close_wait=15"
+        "net.netfilter.nf_conntrack_tcp_timeout_fin_wait=30"
+        "net.netfilter.nf_conntrack_udp_timeout=30"
+        "net.netfilter.nf_conntrack_udp_timeout_stream=90"
+        "vm.dirty_background_bytes=${dirty_bg_bytes}"
+        "vm.dirty_bytes=${dirty_bytes}"
         "vm.vfs_cache_pressure=50"
-        "vm.dirty_background_ratio=5"
-        "vm.dirty_ratio=10"
-        "fs.inotify.max_user_instances=1024"
         "kernel.kptr_restrict=1"
         "kernel.dmesg_restrict=1"
     )
+    if [ "$IS_CONTAINER" -eq 0 ]; then
+        sysctl_pairs+=("net.netfilter.nf_conntrack_buckets=${conntrack_buckets}")
+    else
+        delete_sysctl_kv "$SYSCTL_TARGET" "net.netfilter.nf_conntrack_buckets" || true
+    fi
     if [ "$HAS_ZRAM" -eq 0 ]; then
         sysctl_pairs+=("vm.swappiness=10")
     fi
 
+    local def_dev="" cur_ra=""
+    while IFS= read -r def_dev; do
+        [ -n "$def_dev" ] || continue
+        if [[ "$def_dev" =~ ^[a-zA-Z0-9_-]+$ ]] && [ -r "/proc/sys/net/ipv6/conf/${def_dev}/accept_ra" ]; then
+            cur_ra="$(cat "/proc/sys/net/ipv6/conf/${def_dev}/accept_ra" 2>/dev/null || echo 0)"
+            if [ "$cur_ra" = "1" ] || [ "$cur_ra" = "2" ]; then
+                sysctl_pairs+=("net.ipv6.conf.${def_dev}.accept_ra=2")
+            fi
+        fi
+    done < <(get_default_net_ifaces)
+
     local -a sysctl_min_pairs=(
-        "net.core.somaxconn=4096"
-        "net.core.optmem_max=65536"
+        "net.core.somaxconn=${somaxconn}"
+        "net.core.optmem_max=${optmem_max}"
+        "net.core.rmem_default=${default_rbuf}"
+        "net.core.wmem_default=${default_wbuf}"
+        "vm.min_free_kbytes=${min_free_kb}"
+        "fs.file-max=2097152"
+        "fs.nr_open=2097152"
+        "fs.inotify.max_user_instances=1024"
         "fs.inotify.max_user_watches=${inotify_watches}"
-        "net.core.rmem_default=${default_buf}"
-        "net.core.wmem_default=${default_buf}"
     )
 
     local item="" k="" v="" ppath="" changed=0
+    if delete_sysctl_kv "$SYSCTL_TARGET" "vm.dirty_background_ratio"; then
+        changed=1
+    fi
+    if delete_sysctl_kv "$SYSCTL_TARGET" "vm.dirty_ratio"; then
+        changed=1
+    fi
+    if delete_sysctl_kv "$SYSCTL_TARGET" "net.core.rps_sock_flow_entries"; then
+        changed=1
+    fi
+
     for item in "${sysctl_pairs[@]}"; do
         k="${item%%=*}"
         v="${item#*=}"
@@ -2159,10 +2341,26 @@ apply_sysctl_optimizations() {
     else
         sysctl --system >/dev/null 2>&1 || sysctl -p "$SYSCTL_TARGET" >/dev/null 2>&1 || true
     fi
-    local rp=""
+    local rp="" rp_name=""
     for rp in /proc/sys/net/ipv4/conf/*/accept_redirects /proc/sys/net/ipv4/conf/*/send_redirects /proc/sys/net/ipv6/conf/*/accept_redirects; do
         if [ -w "$rp" ]; then
             printf '0\n' > "$rp" 2>/dev/null || true
+        fi
+    done
+    for rp in /proc/sys/net/ipv4/conf/*/rp_filter; do
+        rp_name="${rp%/rp_filter}"
+        rp_name="${rp_name##*/}"
+        [ "$rp_name" = "lo" ] && continue
+        if [ -w "$rp" ]; then
+            printf '2\n' > "$rp" 2>/dev/null || true
+        fi
+    done
+    for rp in /proc/sys/net/ipv6/conf/*/accept_ra; do
+        rp_name="${rp%/accept_ra}"
+        rp_name="${rp_name##*/}"
+        [ "$rp_name" = "lo" ] && continue
+        if [ -w "$rp" ] && [ "$(cat "$rp" 2>/dev/null || echo 0)" = "1" ]; then
+            printf '2\n' > "$rp" 2>/dev/null || true
         fi
     done
     if [ "$changed" -eq 1 ]; then
@@ -2345,11 +2543,11 @@ step_system_optimize() {
     fi
 
     if [ -f /etc/systemd/system.conf ]; then
-        if upsert_ini_section /etc/systemd/system.conf "[Manager]" "DefaultLimitNOFILE=65536:524288"; then
+        if upsert_ini_section /etc/systemd/system.conf "[Manager]" "DefaultLimitNOFILE=65536:1048576"; then
             if [ "$HAS_SYSTEMD" -eq 1 ]; then
                 systemctl daemon-reexec >/dev/null 2>&1 || systemctl daemon-reload >/dev/null 2>&1 || true
             fi
-            ok "system.conf 已放开 DefaultLimitNOFILE (65536:524288)"
+            ok "system.conf 已放开 DefaultLimitNOFILE (65536:1048576)"
         else
             ok "system.conf 限额已就绪"
         fi
@@ -2357,7 +2555,7 @@ step_system_optimize() {
 
     if [ -f /etc/security/limits.conf ]; then
         local lim_body
-        lim_body=$'* soft nofile 65536\n* hard nofile 524288\nroot soft nofile 65536\nroot hard nofile 524288'
+        lim_body=$'* soft nofile 65536\n* hard nofile 1048576\nroot soft nofile 65536\nroot hard nofile 1048576'
         if upsert_block_file /etc/security/limits.conf "# >>> sys-opt-limits >>>" "# <<< sys-opt-limits <<<" "$lim_body" '^[[:space:]]*#[[:space:]]*End of file'; then
             ok "limits.conf 已放开文件句柄上限"
         else
@@ -2500,10 +2698,10 @@ step_deep_cleanup() {
 print_final_summary() {
     step_title "7/7" "终态实测核验"
     local cc_now="" qdisc_def="" def_dev="" live_qdisc="" disk_now="" bbr_real="" fq_real=""
+    local -a fq_parts=()
+    local all_fq=1 has_live_q=0
     cc_now="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
     qdisc_def="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)"
-    def_dev="$(get_default_net_iface)"
-    live_qdisc="$(get_live_nic_qdisc "$def_dev")"
     disk_now="$(df -Ph / 2>/dev/null | awk 'NR==2 {printf "%s/%s (%s)", $3, $2, $5}')"
 
     if [[ "$cc_now" == bbr* ]] && { grep -qw tcp_bbr /proc/modules 2>/dev/null || is_builtin_mod tcp_bbr; }; then
@@ -2514,13 +2712,27 @@ print_final_summary() {
         bbr_real="${C_BYLW}未开启 (当前: ${cc_now})${C_RST}"
     fi
 
-    if [ -n "$def_dev" ] && [ -n "$live_qdisc" ]; then
-        if [[ "$live_qdisc" =~ (^|[,(])fq([,)]|$) ]]; then
-            fq_real="${C_BGRN}默认 ${qdisc_def} · ${def_dev} 实时 ${live_qdisc}${C_RST}"
+    while IFS= read -r def_dev; do
+        [ -n "$def_dev" ] || continue
+        live_qdisc="$(get_live_nic_qdisc "$def_dev")"
+        [ -n "$live_qdisc" ] || continue
+        has_live_q=1
+        fq_parts+=("${def_dev}:${live_qdisc}")
+        if ! [[ "$live_qdisc" =~ (^|[,(])fq([,)]|$) ]]; then
+            all_fq=0
+        fi
+    done < <(get_default_net_ifaces)
+
+    if [ "$has_live_q" -eq 1 ]; then
+        local fq_joined=""
+        printf -v fq_joined '%s, ' "${fq_parts[@]}"
+        fq_joined="${fq_joined%, }"
+        if [ "$all_fq" -eq 1 ]; then
+            fq_real="${C_BGRN}默认 ${qdisc_def} · 实时 ${fq_joined}${C_RST}"
         elif [ "$qdisc_def" = "fq" ]; then
-            fq_real="${C_BYLW}默认 ${qdisc_def} · ${def_dev} 当前 ${live_qdisc} (重启生效)${C_RST}"
+            fq_real="${C_BYLW}默认 ${qdisc_def} · 当前 ${fq_joined} (重启生效)${C_RST}"
         else
-            fq_real="${C_BYLW}默认 ${qdisc_def} · ${def_dev} 实时 ${live_qdisc}${C_RST}"
+            fq_real="${C_BYLW}默认 ${qdisc_def} · 实时 ${fq_joined}${C_RST}"
         fi
     else
         fq_real="默认 ${qdisc_def}"
