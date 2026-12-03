@@ -30,6 +30,7 @@ RESOLVCONF_ACTIVE=0
 
 NET_MANAGERS=()
 DNS_PUSH_SOURCES=()
+DOMAIN_PUSH_SOURCES=()
 HOST_PUSH_SOURCES=()
 DNS_ORDER=()
 
@@ -637,38 +638,64 @@ ifupdown_has_dhcp() {
     grep -qE '^[[:space:]]*iface[[:space:]]+[^[:space:]]+[[:space:]]+inet6?[[:space:]]+dhcp([[:space:]]|$)' "${files[@]}" 2>/dev/null
 }
 
+netplan_supports_ra_overrides() {
+    grep -rqE '\bra-overrides\b' /usr/lib/*/libnetplan* /usr/share/netplan /usr/lib/python3*/dist-packages/netplan 2>/dev/null
+}
+
 check_netplan_push_flags() {
     local file="$1"
+    local supports_ra=0
+    netplan_supports_ra_overrides && supports_ra=1
     if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
-        python3 - "$file" 2>/dev/null <<'PYEOF'
+        python3 - "$file" "$supports_ra" 2>/dev/null <<'PYEOF'
 import sys, yaml
-with open(sys.argv[1], 'r', encoding='utf-8') as f:
+path, supports_ra = sys.argv[1], sys.argv[2] == '1'
+with open(path, 'r', encoding='utf-8') as f:
     data = yaml.safe_load(f) or {}
 net = data.get('network', {}) if isinstance(data, dict) else {}
 if not isinstance(net, dict):
     sys.exit(0)
 push_dns = False
+push_domain = False
 push_host = False
-for sec in ('ethernets', 'wifis'):
+for sec in ('ethernets', 'wifis', 'bonds', 'bridges', 'vlans'):
     devs = net.get(sec)
     if not isinstance(devs, dict):
         continue
     for _, cfg in devs.items():
         if not isinstance(cfg, dict):
             continue
-        for ver in ('4', '6'):
-            if str(cfg.get(f'dhcp{ver}', '')).lower() in ('true', 'yes', '1'):
-                ov = cfg.get(f'dhcp{ver}-overrides') or {}
-                if ov.get('use-dns') is not False:
-                    push_dns = True
-                if ov.get('use-hostname') is not False:
-                    push_host = True
-        if str(cfg.get('accept-ra', '')).lower() in ('true', 'yes', '1'):
-            ov6 = cfg.get('dhcp6-overrides') or {}
-            if ov6.get('use-dns') is not False:
+        has4 = str(cfg.get('dhcp4', '')).lower() in ('true', 'yes', '1')
+        has6 = str(cfg.get('dhcp6', '')).lower() in ('true', 'yes', '1')
+        has_ra = str(cfg.get('accept-ra', '')).lower() in ('true', 'yes', '1')
+        for ver, active in (('4', has4), ('6', has6)):
+            if not active:
+                continue
+            ov = cfg.get(f'dhcp{ver}-overrides') or {}
+            if ov.get('use-dns') is not False:
                 push_dns = True
+            if ov.get('use-domains') is not False:
+                push_domain = True
+            if ov.get('use-hostname') is not False:
+                push_host = True
+        if has_ra and not has6:
+            if supports_ra:
+                ra_ov = cfg.get('ra-overrides') or {}
+                if ra_ov.get('use-dns') is not False:
+                    push_dns = True
+                if ra_ov.get('use-domains') is not False:
+                    push_domain = True
+            elif 'dhcp6-overrides' in cfg:
+                ov6 = cfg.get('dhcp6-overrides') or {}
+                if ov6.get('use-dns') is not False:
+                    push_dns = True
+        ns = cfg.get('nameservers') or {}
+        if isinstance(ns, dict) and ns.get('search'):
+            push_domain = True
 if push_dns:
     print('DNS')
+if push_domain:
+    print('DOMAIN')
 if push_host:
     print('HOST')
 PYEOF
@@ -676,26 +703,31 @@ PYEOF
     fi
     if grep -qE '^[[:space:]]*(dhcp[46]|accept-ra):[[:space:]]*(true|yes)' "$file" 2>/dev/null; then
         grep -qE '^[[:space:]]*use-dns:[[:space:]]*(false|no)' "$file" 2>/dev/null || echo "DNS"
+        grep -qE '^[[:space:]]*use-domains:[[:space:]]*(false|no)' "$file" 2>/dev/null || echo "DOMAIN"
         if grep -qE '^[[:space:]]*dhcp[46]:[[:space:]]*(true|yes)' "$file" 2>/dev/null; then
             grep -qE '^[[:space:]]*use-hostname:[[:space:]]*(false|no)' "$file" 2>/dev/null || echo "HOST"
         fi
     fi
+    if grep -qE '^[[:space:]]*search:[[:space:]]*' "$file" 2>/dev/null; then
+        echo "DOMAIN"
+    fi
 }
 
-get_nm_effective_dns() {
-    local main_conf="${1:-/etc/NetworkManager/NetworkManager.conf}"
-    local conf_d="${2:-/etc/NetworkManager/conf.d}"
+get_nm_effective_kv() {
+    local target_key="$1"
+    local main_conf="${2:-/etc/NetworkManager/NetworkManager.conf}"
+    local conf_d="${3:-/etc/NetworkManager/conf.d}"
     local val="" f="" hit=""
     for f in "$main_conf" "$conf_d"/*.conf; do
         [ -f "$f" ] || continue
-        hit="$(awk '
+        hit="$(awk -v k="$target_key" '
             function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
             /^[[:space:]]*\[/ { in_main = (trim($0) == "[main]"); next }
             in_main {
                 line = trim($0)
                 if (line ~ /^[#;]/ || line == "") next
-                if (line ~ /^dns[[:space:]]*=/) {
-                    sub(/^dns[[:space:]]*=[[:space:]]*/, "", line)
+                if (line ~ "^" k "[[:space:]]*=") {
+                    sub("^" k "[[:space:]]*=[[:space:]]*", "", line)
                     sub(/[[:space:]]*[#;].*/, "", line)
                     res = trim(line)
                 }
@@ -707,6 +739,25 @@ get_nm_effective_dns() {
     printf '%s' "$val"
 }
 
+get_nm_effective_dns() {
+    get_nm_effective_kv "dns" "${1:-/etc/NetworkManager/NetworkManager.conf}" "${2:-/etc/NetworkManager/conf.d}"
+}
+
+get_ifupdown_files() {
+    if [ "$#" -gt 0 ]; then
+        local f=""
+        for f in "$@"; do
+            [ -f "$f" ] && printf '%s\n' "$f"
+        done
+        return 0
+    fi
+    [ -f /etc/network/interfaces ] && printf '%s\n' /etc/network/interfaces
+    local f=""
+    for f in /etc/network/interfaces.d/*; do
+        [ -f "$f" ] && printf '%s\n' "$f"
+    done
+}
+
 detect_network_and_push_status() {
     NETPLAN_ACTIVE=0
     NM_ACTIVE=0
@@ -715,6 +766,7 @@ detect_network_and_push_status() {
 
     NET_MANAGERS=()
     DNS_PUSH_SOURCES=()
+    DOMAIN_PUSH_SOURCES=()
     HOST_PUSH_SOURCES=()
 
     if ip -4 route show default 2>/dev/null | grep -q .; then
@@ -749,10 +801,26 @@ detect_network_and_push_status() {
        { [ "$has_ifup_dhcp" -eq 1 ] && is_pkg_installed dhcpcd-base && ! is_pkg_installed isc-dhcp-client; }; then
         add_unique_item NET_MANAGERS "dhcpcd"
         if [ -f /etc/dhcpcd.conf ]; then
-            if ! grep -qE '^[[:space:]]*nohook[[:space:]].*resolv\.conf' /etc/dhcpcd.conf 2>/dev/null; then
+            if ! grep -qE '^[[:space:]]*nohook[[:space:]].*resolv\.conf' /etc/dhcpcd.conf 2>/dev/null || \
+               grep -qE '^[[:space:]]*option[[:space:]].*\bdomain_name_servers\b' /etc/dhcpcd.conf 2>/dev/null || \
+               ! grep -qE '^[[:space:]]*nooption[[:space:]]+domain_name_servers([[:space:]]|$)' /etc/dhcpcd.conf 2>/dev/null || \
+               ! grep -qE '^[[:space:]]*nooption[[:space:]]+dhcp6_name_servers([[:space:]]|$)' /etc/dhcpcd.conf 2>/dev/null || \
+               grep -qE '^[[:space:]]*static[[:space:]]+domain_name_servers=' /etc/dhcpcd.conf 2>/dev/null; then
                 add_unique_item DNS_PUSH_SOURCES "dhcpcd"
             fi
-            if ! grep -qE '^[[:space:]]*nohook[[:space:]].*hostname' /etc/dhcpcd.conf 2>/dev/null; then
+            if ! grep -qE '^[[:space:]]*nohook[[:space:]].*resolv\.conf' /etc/dhcpcd.conf 2>/dev/null || \
+               grep -qE '^[[:space:]]*option[[:space:]].*\b(domain_name|domain_search)\b' /etc/dhcpcd.conf 2>/dev/null || \
+               ! grep -qE '^[[:space:]]*nooption[[:space:]]+domain_name([[:space:]]|$)' /etc/dhcpcd.conf 2>/dev/null || \
+               ! grep -qE '^[[:space:]]*nooption[[:space:]]+domain_search([[:space:]]|$)' /etc/dhcpcd.conf 2>/dev/null || \
+               ! grep -qE '^[[:space:]]*nooption[[:space:]]+dhcp6_domain_search([[:space:]]|$)' /etc/dhcpcd.conf 2>/dev/null || \
+               grep -qE '^[[:space:]]*static[[:space:]]+(domain_name|domain_search)=' /etc/dhcpcd.conf 2>/dev/null; then
+                add_unique_item DOMAIN_PUSH_SOURCES "dhcpcd"
+            fi
+            if ! grep -qE '^[[:space:]]*nohook[[:space:]].*hostname' /etc/dhcpcd.conf 2>/dev/null || \
+               grep -qE '^[[:space:]]*option[[:space:]].*\bhost_name\b' /etc/dhcpcd.conf 2>/dev/null || \
+               ! grep -qE '^[[:space:]]*nooption[[:space:]]+host_name([[:space:]]|$)' /etc/dhcpcd.conf 2>/dev/null || \
+               ! grep -qE '^[[:space:]]*nooption[[:space:]]+fqdn([[:space:]]|$)' /etc/dhcpcd.conf 2>/dev/null || \
+               ! grep -qE '^[[:space:]]*nooption[[:space:]]+dhcp6_fqdn([[:space:]]|$)' /etc/dhcpcd.conf 2>/dev/null; then
                 add_unique_item HOST_PUSH_SOURCES "dhcpcd"
             fi
         fi
@@ -764,18 +832,30 @@ detect_network_and_push_status() {
         if [ -f /etc/dhcp/dhclient.conf ]; then
             local clean_dhc=""
             clean_dhc="$(sed 's/#.*$//' /etc/dhcp/dhclient.conf 2>/dev/null | tr '\n' ' ')"
-            if grep -qE '\brequest\b[^;]*(domain-name-servers|domain-name|domain-search|dhcp6\.name-servers|dhcp6\.domain-search)' <<< "$clean_dhc" && \
-               ! grep -qE '\bsupersede[[:space:]]+domain-name-servers\b' <<< "$clean_dhc"; then
+            if grep -qE '(^|[[:space:];{}])(also[[:space:]]+)?(request|prepend|append|default|supersede)([[:space:]]+[^;]*)?[[:space:],](domain-name-servers|dhcp6\.name-servers)([[:space:],;]|$)' <<< "$clean_dhc"; then
                 add_unique_item DNS_PUSH_SOURCES "dhclient"
             fi
-            if grep -qE '\brequest\b[^;]*host-name' <<< "$clean_dhc"; then
+            if grep -qE '(^|[[:space:];{}])(also[[:space:]]+)?(request|prepend|append|default|supersede)([[:space:]]+[^;]*)?[[:space:],](domain-name|domain-search|dhcp6\.domain-search)([[:space:],;]|$)' <<< "$clean_dhc"; then
+                add_unique_item DOMAIN_PUSH_SOURCES "dhclient"
+            fi
+            if grep -qE '(^|[[:space:];{}])(also[[:space:]]+)?(request|prepend|append|default|supersede)([[:space:]]+[^;]*)?[[:space:],](host-name|fqdn\.fqdn|dhcp6\.fqdn)([[:space:],;]|$)' <<< "$clean_dhc"; then
+                add_unique_item HOST_PUSH_SOURCES "dhclient"
+            fi
+            if ! grep -qE '(^|[[:space:];{}])request([[:space:];]|$)' <<< "$clean_dhc"; then
+                add_unique_item DNS_PUSH_SOURCES "dhclient"
+                add_unique_item DOMAIN_PUSH_SOURCES "dhclient"
                 add_unique_item HOST_PUSH_SOURCES "dhclient"
             fi
         fi
-        if [ -f /etc/dhcp/dhclient.d/google_hostname.sh ]; then
-            add_unique_item HOST_PUSH_SOURCES "gcp-dhcp"
-        fi
     fi
+
+    local gcp_f=""
+    for gcp_f in /etc/dhcp/dhclient.d/google_hostname.sh /etc/dhcp/dhclient-exit-hooks.d/google_set_hostname /etc/NetworkManager/dispatcher.d/google_hostname.sh; do
+        if [ -f "$gcp_f" ] && ! grep -q 'sys-opt-noop' "$gcp_f" 2>/dev/null; then
+            add_unique_item HOST_PUSH_SOURCES "gcp-dhcp"
+            break
+        fi
+    done
 
     if compgen -G "/etc/netplan/*.yaml" >/dev/null 2>&1; then
         NETPLAN_ACTIVE=1
@@ -785,8 +865,15 @@ detect_network_and_push_status() {
             [ -f "$yf" ] || continue
             flags="$(check_netplan_push_flags "$yf")"
             grep -qx 'DNS' <<< "$flags" && add_unique_item DNS_PUSH_SOURCES "netplan"
+            grep -qx 'DOMAIN' <<< "$flags" && add_unique_item DOMAIN_PUSH_SOURCES "netplan"
             grep -qx 'HOST' <<< "$flags" && add_unique_item HOST_PUSH_SOURCES "netplan"
         done
+    fi
+
+    if [ "$NETPLAN_ACTIVE" -eq 1 ] && [ -f /etc/default/instance_configs.cfg ] && \
+       grep -qiE '^[[:space:]]*restore_debian12_netplan_config[[:space:]]*=[[:space:]]*(true|yes|1)\b' /etc/default/instance_configs.cfg 2>/dev/null; then
+        add_unique_item DNS_PUSH_SOURCES "gcp-agent"
+        add_unique_item DOMAIN_PUSH_SOURCES "gcp-agent"
     fi
 
     if [ "$HAS_SYSTEMD" -eq 1 ] && systemctl is-active --quiet systemd-networkd 2>/dev/null; then
@@ -797,26 +884,57 @@ detect_network_and_push_status() {
             if grep -qiE '^[[:space:]]*DHCP[[:space:]]*=[[:space:]]*(yes|true|1|ipv4|ipv6|both)' "$nf" 2>/dev/null || \
                grep -qiE '^[[:space:]]*IPv6AcceptRA[[:space:]]*=[[:space:]]*(yes|true|1)' "$nf" 2>/dev/null; then
                 grep -qiE '^[[:space:]]*UseDNS[[:space:]]*=[[:space:]]*(no|false|0)' "$nf" 2>/dev/null || add_unique_item DNS_PUSH_SOURCES "networkd"
+                if grep -qiE '^[[:space:]]*UseDomains[[:space:]]*=[[:space:]]*(yes|true|1|route)' "$nf" 2>/dev/null; then
+                    add_unique_item DOMAIN_PUSH_SOURCES "networkd"
+                fi
                 if grep -qiE '^[[:space:]]*DHCP[[:space:]]*=[[:space:]]*(yes|true|1|ipv4|ipv6|both)' "$nf" 2>/dev/null; then
                     grep -qiE '^[[:space:]]*UseHostname[[:space:]]*=[[:space:]]*(no|false|0)' "$nf" 2>/dev/null || add_unique_item HOST_PUSH_SOURCES "networkd"
                 fi
             fi
+            if grep -qiE '^[[:space:]]*Domains[[:space:]]*=[[:space:]]*[^[:space:]#]+' "$nf" 2>/dev/null; then
+                add_unique_item DOMAIN_PUSH_SOURCES "networkd"
+            fi
         done
     fi
+
+    local if_f=""
+    while IFS= read -r if_f; do
+        [ -n "$if_f" ] || continue
+        if grep -qiE '^[[:space:]]*dns-(search|domain)[[:space:]]+[^[:space:]]+' "$if_f" 2>/dev/null; then
+            add_unique_item DOMAIN_PUSH_SOURCES "ifupdown"
+            break
+        fi
+    done < <(get_ifupdown_files)
 
     if [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf 2>/dev/null | grep -q 'systemd/resolve'; then
         add_unique_item NET_MANAGERS "resolved"
         add_unique_item DNS_PUSH_SOURCES "systemd-resolved"
     elif [ "$HAS_SYSTEMD" -eq 1 ] && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
         add_unique_item NET_MANAGERS "resolved"
-        if grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' /etc/resolv.conf 2>/dev/null || [ ! -s /etc/resolv.conf ]; then
+        if grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' /etc/resolv.conf 2>/dev/null || \
+           [ ! -s /etc/resolv.conf ] || \
+           grep -qE '^[[:space:]]*hosts:.*[[:space:]]resolve([[:space:]\[]|$)' /etc/nsswitch.conf 2>/dev/null; then
             add_unique_item DNS_PUSH_SOURCES "systemd-resolved"
+        fi
+    fi
+    if has_array_item DNS_PUSH_SOURCES "systemd-resolved"; then
+        local rf=""
+        for rf in /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf; do
+            [ -f "$rf" ] || continue
+            if grep -qiE '^[[:space:]]*Domains[[:space:]]*=[[:space:]]*[^[:space:]#]+' "$rf" 2>/dev/null; then
+                add_unique_item DOMAIN_PUSH_SOURCES "systemd-resolved"
+                break
+            fi
+        done
+        if grep -qE '^[[:space:]]*(domain|search)[[:space:]]+[^[:space:]]+' /run/systemd/resolve/stub-resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null; then
+            add_unique_item DOMAIN_PUSH_SOURCES "systemd-resolved"
         fi
     fi
 
     if pgrep -x rdnssd >/dev/null 2>&1 || { [ "$HAS_SYSTEMD" -eq 1 ] && systemctl is-active --quiet rdnssd 2>/dev/null; }; then
         RDNSSD_ACTIVE=1
         add_unique_item DNS_PUSH_SOURCES "rdnssd-RA"
+        add_unique_item DOMAIN_PUSH_SOURCES "rdnssd-RA"
     fi
 
     local openresolv_locked=0
@@ -827,10 +945,15 @@ detect_network_and_push_status() {
     if [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf 2>/dev/null | grep -q 'resolvconf'; then
         RESOLVCONF_ACTIVE=1
         add_unique_item DNS_PUSH_SOURCES "resolvconf"
+        grep -qE '^[[:space:]]*(domain|search)[[:space:]]+[^[:space:]]+' /etc/resolv.conf 2>/dev/null && add_unique_item DOMAIN_PUSH_SOURCES "resolvconf"
     elif command -v resolvconf >/dev/null 2>&1 && [ "$openresolv_locked" -eq 0 ] && [ -f /etc/resolvconf.conf ] && \
          { grep -qiE 'Generated by.*resolvconf' /etc/resolv.conf 2>/dev/null || is_pkg_installed openresolv; }; then
         RESOLVCONF_ACTIVE=1
         add_unique_item DNS_PUSH_SOURCES "resolvconf"
+        if grep -qE '^[[:space:]]*(domain|search)[[:space:]]+[^[:space:]]+' /etc/resolv.conf 2>/dev/null || \
+           grep -qE '^[[:space:]]*(search_domains|domain_name)[[:space:]]*=[[:space:]]*[^[:space:]#]+' /etc/resolvconf.conf 2>/dev/null; then
+            add_unique_item DOMAIN_PUSH_SOURCES "resolvconf"
+        fi
     fi
 
     if [ -f /etc/NetworkManager/NetworkManager.conf ] && [ "$HAS_SYSTEMD" -eq 1 ] && \
@@ -839,26 +962,55 @@ detect_network_and_push_status() {
         add_unique_item NET_MANAGERS "NetworkManager"
         if [ "$(get_nm_effective_dns)" != "none" ]; then
             add_unique_item DNS_PUSH_SOURCES "NetworkManager"
+            add_unique_item DOMAIN_PUSH_SOURCES "NetworkManager"
+        fi
+        local nmc=""
+        for nmc in /etc/NetworkManager/system-connections/*.nmconnection; do
+            [ -f "$nmc" ] || continue
+            if grep -qE '^[[:space:]]*dns-search[[:space:]]*=[[:space:]]*[^[:space:]#]+' "$nmc" 2>/dev/null; then
+                add_unique_item DOMAIN_PUSH_SOURCES "NetworkManager"
+                break
+            fi
+        done
+        if [ "$(get_nm_effective_kv "hostname-mode")" != "none" ]; then
+            add_unique_item HOST_PUSH_SOURCES "NetworkManager"
         fi
     fi
 
     if command -v cloud-init >/dev/null 2>&1 && [ -f /etc/cloud/cloud.cfg ] && [ ! -f /etc/cloud/cloud-init.disabled ] && \
        { [ "$HAS_SYSTEMD" -eq 0 ] || systemctl is-enabled cloud-init.service >/dev/null 2>&1 || systemctl is-enabled cloud-init-local.service >/dev/null 2>&1; }; then
         add_unique_item NET_MANAGERS "cloud-init"
-        local ci_pres="" ci_dns=""
+        local ci_pres="" ci_dns="" ci_hosts=""
         ci_pres="$(get_cloudinit_effective_bool "preserve_hostname")"
         if [ "$ci_pres" != "true" ]; then
             add_unique_item HOST_PUSH_SOURCES "cloud-init"
         fi
+        ci_hosts="$(get_cloudinit_effective_bool "manage_etc_hosts")"
+        if [ "$ci_hosts" = "true" ] || [ "$ci_hosts" = "localhost" ]; then
+            add_unique_item HOST_PUSH_SOURCES "cloud-init"
+            add_unique_item DOMAIN_PUSH_SOURCES "cloud-init"
+        fi
         ci_dns="$(get_cloudinit_effective_bool "manage_resolv_conf")"
         if [ "$ci_dns" = "true" ]; then
             add_unique_item DNS_PUSH_SOURCES "cloud-init"
+            add_unique_item DOMAIN_PUSH_SOURCES "cloud-init"
         fi
     fi
 
     if [ -f /etc/waagent.conf ] && grep -qE '^[[:space:]]*Provisioning\.MonitorHostName[[:space:]]*=[[:space:]]*y' /etc/waagent.conf 2>/dev/null && \
        { [ "$HAS_SYSTEMD" -eq 0 ] || systemctl is-active --quiet walinuxagent 2>/dev/null || systemctl is-enabled walinuxagent >/dev/null 2>&1; }; then
         add_unique_item HOST_PUSH_SOURCES "waagent"
+    fi
+
+    if [ -f /etc/oci-hostname.conf ]; then
+        local oci_val=""
+        oci_val="$(awk -F= '/^[[:space:]]*PRESERVE_HOSTINFO[[:space:]]*=/{v=$2; gsub(/[[:space:]"#].*/, "", v)} END{print v}' /etc/oci-hostname.conf 2>/dev/null || true)"
+        if [ "$oci_val" != "2" ]; then
+            add_unique_item DOMAIN_PUSH_SOURCES "oci-metadata"
+            if [ -z "$oci_val" ] || [ "$oci_val" = "0" ]; then
+                add_unique_item HOST_PUSH_SOURCES "oci-metadata"
+            fi
+        fi
     fi
 
     if [ -s /etc/resolv.conf ] && grep -qE '^[[:space:]]*nameserver[[:space:]]+[^[:space:]]+' /etc/resolv.conf 2>/dev/null; then
@@ -869,6 +1021,9 @@ detect_network_and_push_status() {
         fi
     else
         add_unique_item DNS_PUSH_SOURCES "缺失"
+    fi
+    if [ -s /etc/resolv.conf ] && grep -qE '^[[:space:]]*(domain|search)[[:space:]]+[^[:space:]]+' /etc/resolv.conf 2>/dev/null; then
+        add_unique_item DOMAIN_PUSH_SOURCES "resolv.conf域"
     fi
 
     if [ "${#NET_MANAGERS[@]}" -eq 0 ]; then
@@ -991,10 +1146,15 @@ format_dns_lines() {
     for ns in "${extra[@]}"; do
         echo -e "        ${ns}"
     done
+    local dom_line=""
+    dom_line="$(awk '/^[[:space:]]*(domain|search)[[:space:]]+/ {sub(/^[[:space:]]*(domain|search)[[:space:]]+/, ""); gsub(/[[:space:]]+/, " "); out = (out == "" ? $0 : out " " $0)} END{print out}' /etc/resolv.conf 2>/dev/null || true)"
+    if [ -n "$dom_line" ]; then
+        echo -e "  ${C_DIM}域搜:${C_RST} ${C_BYLW}${dom_line}${C_RST}"
+    fi
 }
 
 print_detection_summary() {
-    local disk_info bbr_stat host_now mem_note="" dns_push_str="" host_push_str=""
+    local disk_info bbr_stat host_now mem_note="" dns_push_str="" dom_push_str="" host_push_str=""
     disk_info="$(df -Ph / 2>/dev/null | awk 'NR==2 {printf "%s/%s (%s)", $3, $2, $5}')"
     host_now="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown)"
     bbr_stat="$(probe_bbr_capability_summary)"
@@ -1002,6 +1162,11 @@ print_detection_summary() {
         dns_push_str="${C_BYLW}有 (${DNS_PUSH_SOURCES[*]})${C_RST}"
     else
         dns_push_str="${C_GRN}静态受控${C_RST}"
+    fi
+    if [ "${#DOMAIN_PUSH_SOURCES[@]}" -gt 0 ]; then
+        dom_push_str="${C_BYLW}有 (${DOMAIN_PUSH_SOURCES[*]})${C_RST}"
+    else
+        dom_push_str="${C_GRN}静态受控${C_RST}"
     fi
     if [ "${#HOST_PUSH_SOURCES[@]}" -gt 0 ]; then
         host_push_str="${C_BYLW}有 (${HOST_PUSH_SOURCES[*]})${C_RST}"
@@ -1026,6 +1191,7 @@ print_detection_summary() {
     echo -e "  ${C_DIM}网管:${C_RST} ${NET_MANAGERS[*]}"
     format_dns_lines
     echo -e "  ${C_DIM}DNS下发:${C_RST} ${dns_push_str}"
+    echo -e "  ${C_DIM}域名下发:${C_RST} ${dom_push_str}"
     echo -e "  ${C_DIM}主机下发:${C_RST} ${host_push_str}"
     echo -e "  ${C_DIM}BBR :${C_RST} ${bbr_stat}"
     echo -e "  ${C_DIM}参数:${C_RST} ${SYSCTL_TARGET}"
@@ -1036,45 +1202,101 @@ patch_dhcpcd_conf() {
     local file="${1:-/etc/dhcpcd.conf}"
     local mode="${2:-both}"
     [ -f "$file" ] || return 1
-    local do_dns=0 do_host=0
-    { [ "$mode" = "both" ] || [ "$mode" = "dns" ]; } && do_dns=1
-    { [ "$mode" = "both" ] || [ "$mode" = "host" ]; } && do_host=1
-    [ "$do_dns" -eq 1 ] || [ "$do_host" -eq 1 ] || return 1
+    local do_dns=0 do_domain=0 do_host=0
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",dns,"* ]] && do_dns=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",domain,"* ]] && do_domain=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",host,"* ]] && do_host=1
+    [ "$do_dns" -eq 1 ] || [ "$do_domain" -eq 1 ] || [ "$do_host" -eq 1 ] || return 1
     local tmp_f=""
     ensure_tmp_work
     tmp_f="$(mktemp "${TMP_WORK}/dhcpcd.XXXXXX")"
 
-    awk -v do_dns="$do_dns" -v do_host="$do_host" '
-        BEGIN { inserted = 0 }
-        function emit_nohook() {
+    awk -v do_dns="$do_dns" -v do_domain="$do_domain" -v do_host="$do_host" '
+        BEGIN {
+            inserted = 0
+            if (do_dns) {
+                drop["domain_name_servers"] = 1
+                drop["dhcp6_name_servers"] = 1
+            }
+            if (do_domain) {
+                drop["domain_name"] = 1
+                drop["domain_search"] = 1
+                drop["dhcp6_domain_search"] = 1
+            }
+            if (do_host) {
+                drop["host_name"] = 1
+                drop["fqdn"] = 1
+                drop["dhcp6_fqdn"] = 1
+            }
+        }
+        function emit_directives() {
             if (inserted) return
-            if (do_dns == 1) print "nohook resolv.conf"
-            if (do_host == 1) print "nohook hostname"
+            if (do_dns || do_domain) print "nohook resolv.conf"
+            if (do_host) print "nohook hostname"
+            if (do_dns) {
+                print "nooption domain_name_servers"
+                print "nooption dhcp6_name_servers"
+            }
+            if (do_domain) {
+                print "nooption domain_name"
+                print "nooption domain_search"
+                print "nooption dhcp6_domain_search"
+            }
+            if (do_host) {
+                print "nooption host_name"
+                print "nooption fqdn"
+                print "nooption dhcp6_fqdn"
+            }
             inserted = 1
         }
         {
             raw = $0
             if (raw ~ /^[[:space:]]*nohook[[:space:]]+/) {
                 line = raw
+                sub(/#.*$/, "", line)
                 sub(/^[[:space:]]*nohook[[:space:]]+/, "", line)
+                sub(/[[:space:]]+$/, "", line)
                 n = split(line, toks, /,[[:space:]]*|[[:space:]]+/)
                 kept = ""
                 for (i = 1; i <= n; i++) {
                     if (toks[i] == "") continue
-                    if (do_dns == 1 && toks[i] == "resolv.conf") continue
-                    if (do_host == 1 && toks[i] == "hostname") continue
+                    if ((do_dns || do_domain) && toks[i] == "resolv.conf") continue
+                    if (do_host && toks[i] == "hostname") continue
                     kept = (kept == "" ? toks[i] : kept ", " toks[i])
                 }
                 if (kept != "") print "nohook " kept
                 next
             }
+            if (raw ~ /^[[:space:]]*option[[:space:]]+/) {
+                line = raw
+                sub(/#.*$/, "", line)
+                sub(/^[[:space:]]*option[[:space:]]+/, "", line)
+                sub(/[[:space:]]+$/, "", line)
+                n = split(line, toks, /,[[:space:]]*|[[:space:]]+/)
+                kept = ""
+                for (i = 1; i <= n; i++) {
+                    if (toks[i] == "" || (toks[i] in drop)) continue
+                    kept = (kept == "" ? toks[i] : kept ", " toks[i])
+                }
+                if (kept != "") print "option " kept
+                next
+            }
+            if (raw ~ /^[[:space:]]*nooption[[:space:]]+/) {
+                line = raw
+                sub(/#.*$/, "", line)
+                sub(/^[[:space:]]*nooption[[:space:]]+/, "", line)
+                sub(/[[:space:]]+$/, "", line)
+                if (line in drop) next
+            }
+            if (do_dns && raw ~ /^[[:space:]]*static[[:space:]]+domain_name_servers=/) next
+            if (do_domain && raw ~ /^[[:space:]]*static[[:space:]]+(domain_name|domain_search)=/) next
             if (!inserted && raw ~ /^[[:space:]]*(interface|profile|ssid)[[:space:]]+/) {
-                emit_nohook()
+                emit_directives()
             }
             print raw
         }
         END {
-            emit_nohook()
+            emit_directives()
         }
     ' "$file" > "$tmp_f"
 
@@ -1114,16 +1336,43 @@ patch_dhclient_conf() {
     local file="${1:-/etc/dhcp/dhclient.conf}"
     local mode="${2:-both}"
     [ -f "$file" ] || return 1
-    local do_dns=0 do_host=0
-    { [ "$mode" = "both" ] || [ "$mode" = "dns" ]; } && do_dns=1
-    { [ "$mode" = "both" ] || [ "$mode" = "host" ]; } && do_host=1
-    [ "$do_dns" -eq 1 ] || [ "$do_host" -eq 1 ] || return 1
+    local do_dns=0 do_domain=0 do_host=0
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",dns,"* ]] && do_dns=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",domain,"* ]] && do_domain=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",host,"* ]] && do_host=1
+    [ "$do_dns" -eq 1 ] || [ "$do_domain" -eq 1 ] || [ "$do_host" -eq 1 ] || return 1
     local tmp_f=""
     ensure_tmp_work
     tmp_f="$(mktemp "${TMP_WORK}/dhc.XXXXXX")"
 
-    awk -v do_dns="$do_dns" -v do_host="$do_host" '
-        BEGIN { in_req = 0; req_buf = ""; indent = ""; req_kw = "request" }
+    awk -v do_dns="$do_dns" -v do_domain="$do_domain" -v do_host="$do_host" '
+        BEGIN {
+            in_req = 0; req_buf = ""; indent = ""; req_kw = "request"
+            in_ovr = 0; ovr_buf = ""; ovr_clean = ""; seen_req = 0
+            depth = 0; req_depth = 0
+            if (do_dns) {
+                drop["domain-name-servers"] = 1
+                drop["dhcp6.name-servers"] = 1
+            }
+            if (do_domain) {
+                drop["domain-name"] = 1
+                drop["domain-search"] = 1
+                drop["dhcp6.domain-search"] = 1
+            }
+            if (do_host) {
+                drop["host-name"] = 1
+                drop["fqdn.fqdn"] = 1
+                drop["dhcp6.fqdn"] = 1
+            }
+        }
+        function update_depth(s,    t, opens, closes) {
+            t = s
+            gsub(/"[^"]*"/, "", t)
+            opens = gsub(/\{/, "{", t)
+            closes = gsub(/\}/, "}", t)
+            depth += opens - closes
+            if (depth < 0) depth = 0
+        }
         function flush_req(    s, n, arr, i, tok, out) {
             s = req_buf
             sub(/^[[:space:]]*(also[[:space:]]+)?request[[:space:]]*/, "", s)
@@ -1133,40 +1382,70 @@ patch_dhclient_conf() {
             for (i = 1; i <= n; i++) {
                 tok = arr[i]
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", tok)
-                if (tok == "") continue
-                if (do_dns == 1 && (tok == "domain-name-servers" || tok == "domain-name" || \
-                    tok == "domain-search" || tok == "dhcp6.name-servers" || tok == "dhcp6.domain-search")) continue
-                if (do_host == 1 && tok == "host-name") continue
+                if (tok == "" || (tok in drop)) continue
                 out = (out == "" ? tok : out ", " tok)
             }
-            if (out != "") print indent req_kw " " out ";"
-            in_req = 0
-            req_buf = ""
-            indent = ""
-            req_kw = "request"
+            if (out != "") {
+                print indent req_kw " " out ";"
+                if (req_kw == "request" && req_depth == 0) seen_req = 1
+            } else if (req_kw == "request" && (req_depth > 0 || !seen_req)) {
+                print indent "request subnet-mask, broadcast-address, routers;"
+                if (req_depth == 0) seen_req = 1
+            }
+            in_req = 0; req_buf = ""; indent = ""; req_kw = "request"; req_depth = 0
+        }
+        function check_ovr_flush(    s, opt) {
+            if (ovr_clean !~ /;[[:space:]]*$/) return
+            s = ovr_clean
+            sub(/^[[:space:]]*(supersede|prepend|append|default)[[:space:]]+/, "", s)
+            opt = s
+            sub(/[[:space:];].*/, "", opt)
+            if (!(opt in drop)) print ovr_buf
+            in_ovr = 0; ovr_buf = ""; ovr_clean = ""
         }
         {
             line = $0
+            clean = line
+            sub(/[[:space:]]*#.*/, "", clean)
             if (in_req) {
-                sub(/[[:space:]]*#.*/, "", line)
-                req_buf = req_buf " " line
+                req_buf = req_buf " " clean
                 if (req_buf ~ /;[[:space:]]*$/) flush_req()
+                update_depth(clean)
                 next
             }
-            if (line ~ /^[[:space:]]*(also[[:space:]]+)?request([[:space:]]|$)/) {
+            if (in_ovr) {
+                ovr_buf = ovr_buf "\n" line
+                ovr_clean = ovr_clean " " clean
+                check_ovr_flush()
+                update_depth(clean)
+                next
+            }
+            if (line ~ /^[[:space:]]*(also[[:space:]]+)?request([[:space:];]|$)/) {
                 match(line, /^[[:space:]]*/)
                 indent = substr(line, RSTART, RLENGTH)
                 req_kw = (line ~ /^[[:space:]]*also[[:space:]]+request([[:space:]]|$)/ ? "also request" : "request")
-                sub(/[[:space:]]*#.*/, "", line)
+                req_depth = depth
                 in_req = 1
-                req_buf = line
+                req_buf = clean
                 if (req_buf ~ /;[[:space:]]*$/) flush_req()
+                update_depth(clean)
                 next
             }
+            if (line ~ /^[[:space:]]*(supersede|prepend|append|default)[[:space:]]+/) {
+                in_ovr = 1
+                ovr_buf = line
+                ovr_clean = clean
+                check_ovr_flush()
+                update_depth(clean)
+                next
+            }
+            update_depth(clean)
             print $0
         }
         END {
             if (in_req) flush_req()
+            if (in_ovr) print ovr_buf
+            if (!seen_req) print "request subnet-mask, broadcast-address, routers;"
         }
     ' "$file" > "$tmp_f"
 
@@ -1191,47 +1470,155 @@ patch_openresolv_conf() {
     atomic_replace_if_changed "$tmp_f" "$file" 0644
 }
 
-patch_nm_dns_none() {
-    local main_conf="${1:-/etc/NetworkManager/NetworkManager.conf}"
-    local conf_d="${2:-/etc/NetworkManager/conf.d}"
+patch_nm_settings() {
+    local mode="${1:-both}"
+    local main_conf="${2:-/etc/NetworkManager/NetworkManager.conf}"
+    local conf_d="${3:-/etc/NetworkManager/conf.d}"
+    local conn_d="${4:-/etc/NetworkManager/system-connections}"
+    local do_dns=0 do_domain=0 do_host=0
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",dns,"* ]] && do_dns=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",domain,"* ]] && do_domain=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",host,"* ]] && do_host=1
+    local -a kv=()
+    { [ "$do_dns" -eq 1 ] || [ "$do_domain" -eq 1 ]; } && kv+=("dns=none")
+    [ "$do_host" -eq 1 ] && kv+=("hostname-mode=none")
+    [ "${#kv[@]}" -gt 0 ] || return 1
+
     local chg=1 f=""
-    if [ -f "$main_conf" ] && upsert_ini_section "$main_conf" "[main]" "dns=none"; then
+    if [ -f "$main_conf" ] && upsert_ini_section "$main_conf" "[main]" "${kv[@]}"; then
         chg=0
     fi
     for f in "$conf_d"/*.conf; do
         [ -f "$f" ] || continue
-        if awk '
+        local -a d_kv=()
+        if { [ "$do_dns" -eq 1 ] || [ "$do_domain" -eq 1 ]; } && awk '
             function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
             /^[[:space:]]*\[/ { in_main = (trim($0) == "[main]"); next }
-            in_main {
-                line = trim($0)
-                if (line ~ /^dns[[:space:]]*=/) found = 1
-            }
+            in_main && trim($0) ~ /^dns[[:space:]]*=/ { found = 1 }
             END { exit (found ? 0 : 1) }
         ' "$f"; then
-            upsert_ini_section "$f" "[main]" "dns=none" && chg=0
+            d_kv+=("dns=none")
+        fi
+        if [ "$do_host" -eq 1 ] && awk '
+            function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+            /^[[:space:]]*\[/ { in_main = (trim($0) == "[main]"); next }
+            in_main && trim($0) ~ /^hostname-mode[[:space:]]*=/ { found = 1 }
+            END { exit (found ? 0 : 1) }
+        ' "$f"; then
+            d_kv+=("hostname-mode=none")
+        fi
+        if [ "${#d_kv[@]}" -gt 0 ]; then
+            upsert_ini_section "$f" "[main]" "${d_kv[@]}" && chg=0
         fi
     done
+
+    if [ "$do_domain" -eq 1 ]; then
+        for f in "$conn_d"/*.nmconnection; do
+            [ -f "$f" ] || continue
+            local sec=""
+            for sec in "[ipv4]" "[ipv6]"; do
+                if awk -v tsec="$sec" '
+                    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+                    /^[[:space:]]*\[/ { in_s = (trim($0) == tsec); next }
+                    in_s && trim($0) ~ /^dns-search[[:space:]]*=[[:space:]]*[^[:space:]#]+/ { found = 1 }
+                    END { exit (found ? 0 : 1) }
+                ' "$f"; then
+                    upsert_ini_section "$f" "$sec" "dns-search=" "ignore-auto-dns=true" && chg=0
+                fi
+            done
+        done
+    fi
     return "$chg"
+}
+
+patch_ifupdown_dns_domain() {
+    local chg=1 f="" tmp_f=""
+    ensure_tmp_work
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        grep -qiE '^[[:space:]]*dns-(search|domain)[[:space:]]+[^[:space:]]+' "$f" 2>/dev/null || continue
+        tmp_f="$(mktemp "${TMP_WORK}/ifup.XXXXXX")"
+        grep -viE '^[[:space:]]*dns-(search|domain)[[:space:]]+[^[:space:]]+' "$f" > "$tmp_f" || true
+        atomic_replace_if_changed "$tmp_f" "$f" 0644 && chg=0
+    done < <(get_ifupdown_files "$@")
+    return "$chg"
+}
+
+patch_oci_hostname_conf() {
+    local file="${1:-/etc/oci-hostname.conf}"
+    [ -f "$file" ] || return 1
+    local tmp_f=""
+    ensure_tmp_work
+    tmp_f="$(mktemp "${TMP_WORK}/oci.XXXXXX")"
+    awk '
+        BEGIN { seen = 0 }
+        /^[[:space:]]*PRESERVE_HOSTINFO[[:space:]]*=/ {
+            if (!seen) { print "PRESERVE_HOSTINFO=2"; seen = 1 }
+            next
+        }
+        { print }
+        END { if (!seen) print "PRESERVE_HOSTINFO=2" }
+    ' "$file" > "$tmp_f"
+    atomic_replace_if_changed "$tmp_f" "$file" 0644
+}
+
+patch_noop_hook_script() {
+    local file="$1"
+    [ -f "$file" ] || return 1
+    grep -q 'sys-opt-noop' "$file" 2>/dev/null && return 1
+    local tmp_f=""
+    ensure_tmp_work
+    tmp_f="$(mktemp "${TMP_WORK}/noop.XXXXXX")"
+    awk '
+        NR == 1 && $0 ~ /^#!/ {
+            print
+            print "# >>> sys-opt-noop >>>"
+            print "return 0 2>/dev/null || exit 0"
+            print "# <<< sys-opt-noop <<<"
+            next
+        }
+        NR == 1 {
+            print "# >>> sys-opt-noop >>>"
+            print "return 0 2>/dev/null || exit 0"
+            print "# <<< sys-opt-noop <<<"
+        }
+        { print }
+    ' "$file" > "$tmp_f"
+    atomic_replace_if_changed "$tmp_f" "$file" 0644
 }
 
 patch_netplan_yaml() {
     local file="$1"
     local mode="${2:-both}"
+    local ra_mode="${3:-auto}"
+    local allow_domains="${4:-1}"
     [ -f "$file" ] || return 1
     command -v python3 >/dev/null 2>&1 || return 1
     python3 -c 'import yaml' >/dev/null 2>&1 || return 1
 
+    if [ "$ra_mode" = "auto" ]; then
+        if netplan_supports_ra_overrides; then
+            ra_mode="ra"
+        else
+            ra_mode="dhcp6"
+        fi
+    fi
+
     local dns_csv=""
     dns_csv="$(IFS=,; printf '%s' "${DNS_ORDER[*]}")"
 
-    python3 - "$file" "$dns_csv" "$mode" <<'PYEOF'
+    python3 - "$file" "$dns_csv" "$mode" "$ra_mode" "$allow_domains" <<'PYEOF'
 import sys, yaml
 
-path, dns_csv, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+path, dns_csv, mode, ra_mode, allow_domains = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 dns_addrs = [x for x in dns_csv.split(',') if x]
-do_dns = mode in ('both', 'full', 'dns_only')
-do_host = mode in ('both', 'full', 'host_only')
+toks = set(x.strip() for x in mode.split(',') if x.strip())
+do_dns = bool(toks & {'both', 'full', 'dns_only', 'dns'})
+do_domain = bool(toks & {'both', 'full', 'domain', 'domain_only'})
+do_host = bool(toks & {'both', 'full', 'host_only', 'host'})
+allow_dom_ov = (allow_domains == '1')
+if not (do_dns or do_domain or do_host):
+    sys.exit(1)
 
 with open(path, 'r', encoding='utf-8') as f:
     data = yaml.safe_load(f) or {}
@@ -1241,34 +1628,62 @@ if not isinstance(data, dict) or 'network' not in data or not isinstance(data['n
 
 net = data['network']
 changed = False
-for sec in ('ethernets', 'wifis'):
+for sec in ('ethernets', 'wifis', 'bonds', 'bridges', 'vlans'):
     devs = net.get(sec)
     if not isinstance(devs, dict):
         continue
     for _, cfg in devs.items():
         if not isinstance(cfg, dict):
             continue
+        if do_domain and isinstance(cfg.get('nameservers'), dict):
+            ns = cfg['nameservers']
+            if 'search' in ns:
+                ns.pop('search', None)
+                changed = True
+                if len(ns) == 0:
+                    cfg.pop('nameservers', None)
         has4 = str(cfg.get('dhcp4', '')).lower() in ('true', 'yes', '1')
         has6 = str(cfg.get('dhcp6', '')).lower() in ('true', 'yes', '1')
         has_ra = str(cfg.get('accept-ra', '')).lower() in ('true', 'yes', '1')
         if not (has4 or has6 or has_ra):
             continue
-        if has4:
-            ov = cfg.setdefault('dhcp4-overrides', {})
+        for ver, active in (('4', has4), ('6', has6)):
+            if not active:
+                continue
+            ov = cfg.setdefault(f'dhcp{ver}-overrides', {})
             if do_dns and ov.get('use-dns') is not False:
                 ov['use-dns'] = False
+                changed = True
+            if do_domain and allow_dom_ov and ov.get('use-domains') is not False:
+                ov['use-domains'] = False
                 changed = True
             if do_host and ov.get('use-hostname') is not False:
                 ov['use-hostname'] = False
                 changed = True
-        if has6 or has_ra:
+        if has4 and has6:
+            ov4 = cfg.setdefault('dhcp4-overrides', {})
             ov6 = cfg.setdefault('dhcp6-overrides', {})
-            if do_dns and ov6.get('use-dns') is not False:
-                ov6['use-dns'] = False
-                changed = True
-            if has6 and do_host and ov6.get('use-hostname') is not False:
-                ov6['use-hostname'] = False
-                changed = True
+            for k in ('use-dns', 'use-domains', 'use-hostname'):
+                if k in ov4 and ov6.get(k) != ov4[k]:
+                    ov6[k] = ov4[k]
+                    changed = True
+                elif k in ov6 and ov4.get(k) != ov6[k]:
+                    ov4[k] = ov6[k]
+                    changed = True
+        if has_ra and not has6:
+            if ra_mode == 'ra':
+                rov = cfg.setdefault('ra-overrides', {})
+                if do_dns and rov.get('use-dns') is not False:
+                    rov['use-dns'] = False
+                    changed = True
+                if do_domain and allow_dom_ov and rov.get('use-domains') is not False:
+                    rov['use-domains'] = False
+                    changed = True
+            elif ra_mode == 'dhcp6' and do_dns:
+                ov6 = cfg.setdefault('dhcp6-overrides', {})
+                if ov6.get('use-dns') is not False:
+                    ov6['use-dns'] = False
+                    changed = True
         if do_dns:
             ns = cfg.setdefault('nameservers', {})
             if ns.get('addresses') != dns_addrs:
@@ -1290,26 +1705,48 @@ patch_systemd_network_file() {
     local file="$1"
     local mode="${2:-both}"
     [ -f "$file" ] || return 1
-    local -a kv4=() kv6=()
-    if [ "$mode" = "both" ] || [ "$mode" = "dns" ]; then
+    local do_dns=0 do_domain=0 do_host=0
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",dns,"* ]] && do_dns=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",domain,"* ]] && do_domain=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",host,"* ]] && do_host=1
+    local -a kv4=() kv6=() kv_ra=()
+    if [ "$do_dns" -eq 1 ]; then
         kv4+=("UseDNS=no")
         kv6+=("UseDNS=no")
+        kv_ra+=("UseDNS=no")
     fi
-    if [ "$mode" = "both" ] || [ "$mode" = "host" ]; then
+    if [ "$do_domain" -eq 1 ]; then
+        kv4+=("UseDomains=no")
+        kv6+=("UseDomains=no")
+        kv_ra+=("UseDomains=no")
+    fi
+    if [ "$do_host" -eq 1 ]; then
         kv4+=("UseHostname=no")
         kv6+=("UseHostname=no")
     fi
     local changed=1
+    if [ "$do_domain" -eq 1 ] && grep -qiE '^[[:space:]]*Domains[[:space:]]*=[[:space:]]*[^[:space:]#]+' "$file" 2>/dev/null; then
+        local tmp_f=""
+        ensure_tmp_work
+        tmp_f="$(mktemp "${TMP_WORK}/netd.XXXXXX")"
+        awk '
+            function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+            /^[[:space:]]*\[/ { in_net = (trim($0) == "[Network]"); print; next }
+            in_net && trim($0) ~ /^Domains[[:space:]]*=/ { next }
+            { print }
+        ' "$file" > "$tmp_f"
+        atomic_replace_if_changed "$tmp_f" "$file" 0644 && changed=0
+    fi
     if [ "${#kv4[@]}" -gt 0 ] && grep -qiE '^[[:space:]]*DHCP[[:space:]]*=[[:space:]]*(yes|true|1|ipv4|both)' "$file" 2>/dev/null; then
         upsert_ini_section "$file" "[DHCPv4]" "${kv4[@]}" && changed=0
     fi
     if [ "${#kv6[@]}" -gt 0 ] && grep -qiE '^[[:space:]]*DHCP[[:space:]]*=[[:space:]]*(yes|true|1|ipv6|both)' "$file" 2>/dev/null; then
         upsert_ini_section "$file" "[DHCPv6]" "${kv6[@]}" && changed=0
     fi
-    if { [ "$mode" = "both" ] || [ "$mode" = "dns" ]; } && \
+    if [ "${#kv_ra[@]}" -gt 0 ] && \
        { grep -qiE '^[[:space:]]*IPv6AcceptRA[[:space:]]*=[[:space:]]*(yes|true|1)' "$file" 2>/dev/null || \
          grep -qE '^\[IPv6AcceptRA\]' "$file" 2>/dev/null; }; then
-        upsert_ini_section "$file" "[IPv6AcceptRA]" "UseDNS=no" && changed=0
+        upsert_ini_section "$file" "[IPv6AcceptRA]" "${kv_ra[@]}" && changed=0
     fi
     return $changed
 }
@@ -1318,15 +1755,19 @@ patch_cloud_cfg() {
     local file="${1:-/etc/cloud/cloud.cfg}"
     local mode="${2:-both}"
     [ -f "$file" ] || return 1
-    local do_dns=0 do_host=0
-    { [ "$mode" = "both" ] || [ "$mode" = "dns" ]; } && do_dns=1
-    { [ "$mode" = "both" ] || [ "$mode" = "host" ]; } && do_host=1
-    [ "$do_dns" -eq 1 ] || [ "$do_host" -eq 1 ] || return 1
+    local do_dns=0 do_domain=0 do_host=0
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",dns,"* ]] && do_dns=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",domain,"* ]] && do_domain=1
+    [[ ",${mode}," == *",both,"* || ",${mode}," == *",host,"* ]] && do_host=1
+    local do_resolv=0 do_hosts_cfg=0
+    { [ "$do_dns" -eq 1 ] || [ "$do_domain" -eq 1 ]; } && do_resolv=1
+    { [ "$do_host" -eq 1 ] || [ "$do_domain" -eq 1 ]; } && do_hosts_cfg=1
+    [ "$do_resolv" -eq 1 ] || [ "$do_hosts_cfg" -eq 1 ] || return 1
     local tmp_f=""
     ensure_tmp_work
     tmp_f="$(mktemp "${TMP_WORK}/cloud.XXXXXX")"
 
-    awk -v do_dns="$do_dns" -v do_host="$do_host" '
+    awk -v do_resolv="$do_resolv" -v do_host="$do_host" -v do_hosts_cfg="$do_hosts_cfg" '
         BEGIN { seen_p = 0 }
         /^[[:space:]]*preserve_hostname:[[:space:]]*/ {
             if (do_host == 1) {
@@ -1338,8 +1779,14 @@ patch_cloud_cfg() {
             }
         }
         /^[[:space:]]*manage_resolv_conf:[[:space:]]*/ {
-            if (do_dns == 1) {
+            if (do_resolv == 1) {
                 print "manage_resolv_conf: false"
+                next
+            }
+        }
+        /^[[:space:]]*manage_etc_hosts:[[:space:]]*/ {
+            if (do_hosts_cfg == 1) {
+                print "manage_etc_hosts: false"
                 next
             }
         }
@@ -1356,14 +1803,18 @@ patch_cloud_cfg() {
     for cf in /etc/cloud/cloud.cfg.d/*.cfg; do
         [ -f "$cf" ] || continue
         if { [ "$do_host" -eq 1 ] && grep -qE '^[[:space:]]*preserve_hostname:' "$cf" 2>/dev/null; } || \
-           { [ "$do_dns" -eq 1 ] && grep -qE '^[[:space:]]*manage_resolv_conf:' "$cf" 2>/dev/null; }; then
+           { [ "$do_resolv" -eq 1 ] && grep -qE '^[[:space:]]*manage_resolv_conf:' "$cf" 2>/dev/null; } || \
+           { [ "$do_hosts_cfg" -eq 1 ] && grep -qE '^[[:space:]]*manage_etc_hosts:' "$cf" 2>/dev/null; }; then
             tmp_f="$(mktemp "${TMP_WORK}/cloudd.XXXXXX")"
-            awk -v do_dns="$do_dns" -v do_host="$do_host" '
+            awk -v do_resolv="$do_resolv" -v do_host="$do_host" -v do_hosts_cfg="$do_hosts_cfg" '
                 /^[[:space:]]*preserve_hostname:[[:space:]]*/ {
                     if (do_host == 1) { print "preserve_hostname: true"; next }
                 }
                 /^[[:space:]]*manage_resolv_conf:[[:space:]]*/ {
-                    if (do_dns == 1) { print "manage_resolv_conf: false"; next }
+                    if (do_resolv == 1) { print "manage_resolv_conf: false"; next }
+                }
+                /^[[:space:]]*manage_etc_hosts:[[:space:]]*/ {
+                    if (do_hosts_cfg == 1) { print "manage_etc_hosts: false"; next }
                 }
                 { print }
             ' "$cf" > "$tmp_f"
@@ -1445,29 +1896,32 @@ write_static_resolv_conf() {
 
 resolve_push_mode() {
     local src="$1"
-    local d=0 h=0
-    has_array_item DNS_PUSH_SOURCES "$src" && d=1
-    has_array_item HOST_PUSH_SOURCES "$src" && h=1
-    if [ "$d" -eq 1 ] && [ "$h" -eq 1 ]; then
+    local -a parts=()
+    has_array_item DNS_PUSH_SOURCES "$src" && parts+=("dns")
+    has_array_item DOMAIN_PUSH_SOURCES "$src" && parts+=("domain")
+    has_array_item HOST_PUSH_SOURCES "$src" && parts+=("host")
+    [ "${#parts[@]}" -gt 0 ] || return 0
+    if [ "${#parts[@]}" -eq 3 ]; then
         printf 'both'
-    elif [ "$d" -eq 1 ]; then
-        printf 'dns'
-    elif [ "$h" -eq 1 ]; then
-        printf 'host'
+    else
+        local IFS=,
+        printf '%s' "${parts[*]}"
     fi
 }
 
 step_dns_and_anti_dhcp() {
-    step_title "1/7" "检测并锁定 DNS 与主机名"
+    step_title "1/7" "检测并锁定 DNS、域名与主机名"
 
-    local has_dns_push=0 has_host_push=0
+    local has_dns_push=0 has_domain_push=0 has_host_push=0 do_resolv=0
     [ "${#DNS_PUSH_SOURCES[@]}" -gt 0 ] && has_dns_push=1
+    [ "${#DOMAIN_PUSH_SOURCES[@]}" -gt 0 ] && has_domain_push=1
     [ "${#HOST_PUSH_SOURCES[@]}" -gt 0 ] && has_host_push=1
+    { [ "$has_dns_push" -eq 1 ] || [ "$has_domain_push" -eq 1 ]; } && do_resolv=1
 
     ensure_hosts_entry
 
-    if [ "$has_dns_push" -eq 0 ] && [ "$has_host_push" -eq 0 ]; then
-        ok "未检测到 DNS 或主机名下发，保持现有静态配置不变"
+    if [ "$do_resolv" -eq 0 ] && [ "$has_host_push" -eq 0 ]; then
+        ok "未检测到 DNS、域名或主机名下发，保持现有静态配置不变"
         return 0
     fi
 
@@ -1489,24 +1943,65 @@ step_dns_and_anti_dhcp() {
         fi
     fi
 
+    if has_array_item HOST_PUSH_SOURCES "gcp-dhcp"; then
+        local gcp_f="" gcp_ch=0
+        for gcp_f in /etc/dhcp/dhclient.d/google_hostname.sh /etc/dhcp/dhclient-exit-hooks.d/google_set_hostname /etc/NetworkManager/dispatcher.d/google_hostname.sh; do
+            if [ -f "$gcp_f" ] && patch_noop_hook_script "$gcp_f"; then
+                gcp_ch=1
+            fi
+        done
+        [ "$gcp_ch" -eq 1 ] && ok "GCP 主机名钩子已禁用"
+    fi
+
     m="$(resolve_push_mode "netplan")"
     if [ -n "$m" ] && [ "$NETPLAN_ACTIVE" -eq 1 ]; then
-        local np_mode="both"
-        [ "$m" = "dns" ] && np_mode="dns_only"
-        [ "$m" = "host" ] && np_mode="host_only"
-        local yf="" yname="" netplan_changed=0
+        local yf="" yname="" netplan_changed=0 bak_dir=""
+        ensure_tmp_work
+        bak_dir="$(mktemp -d "${TMP_WORK}/npbak.XXXXXX")"
         for yf in /etc/netplan/*.yaml; do
             [ -f "$yf" ] || continue
             yname="$(basename "$yf")"
-            if patch_netplan_yaml "$yf" "$np_mode"; then
+            cp -p "$yf" "${bak_dir}/${yname}"
+            if patch_netplan_yaml "$yf" "$m" "auto"; then
                 netplan_changed=1
                 ok "Netplan 已锁定策略 (${yname})"
             fi
         done
         if [ "$netplan_changed" -eq 1 ] && [ "$IS_CONTAINER" -eq 0 ] && command -v netplan >/dev/null 2>&1; then
-            netplan generate >/dev/null 2>&1 || true
+            if ! netplan generate >/dev/null 2>&1; then
+                local fb_ok=0 fb_spec="" fb_ra="" fb_dom=""
+                for fb_spec in dhcp6:1 none:1 none:0; do
+                    fb_ra="${fb_spec%%:*}"
+                    fb_dom="${fb_spec##*:}"
+                    for yf in /etc/netplan/*.yaml; do
+                        [ -f "$yf" ] || continue
+                        yname="$(basename "$yf")"
+                        [ -f "${bak_dir}/${yname}" ] && cp -p "${bak_dir}/${yname}" "$yf"
+                        patch_netplan_yaml "$yf" "$m" "$fb_ra" "$fb_dom" >/dev/null 2>&1 || true
+                    done
+                    if netplan generate >/dev/null 2>&1; then
+                        fb_ok=1
+                        break
+                    fi
+                done
+                if [ "$fb_ok" -eq 0 ]; then
+                    for yf in /etc/netplan/*.yaml; do
+                        [ -f "$yf" ] || continue
+                        yname="$(basename "$yf")"
+                        [ -f "${bak_dir}/${yname}" ] && cp -p "${bak_dir}/${yname}" "$yf"
+                    done
+                fi
+            fi
             netplan apply >/dev/null 2>&1 || true
             wait_default_route_ready || true
+        fi
+    fi
+
+    if { has_array_item DNS_PUSH_SOURCES "gcp-agent" || has_array_item DOMAIN_PUSH_SOURCES "gcp-agent"; } && \
+       [ -f /etc/default/instance_configs.cfg ]; then
+        if upsert_ini_section /etc/default/instance_configs.cfg "[NetworkInterfaces]" "restore_debian12_netplan_config=false"; then
+            [ "$HAS_SYSTEMD" -eq 1 ] && systemctl try-reload-or-restart google-guest-agent >/dev/null 2>&1 || true
+            ok "GCP Guest Agent 已禁用覆盖 Netplan"
         fi
     fi
 
@@ -1530,7 +2025,7 @@ step_dns_and_anti_dhcp() {
     m="$(resolve_push_mode "cloud-init")"
     if [ -n "$m" ] && [ -f /etc/cloud/cloud.cfg ]; then
         if patch_cloud_cfg /etc/cloud/cloud.cfg "$m"; then
-            ok "cloud-init 已锁定主机名与解析策略"
+            ok "cloud-init 已锁定主机名、Hosts 与解析策略"
         fi
     fi
 
@@ -1539,10 +2034,21 @@ step_dns_and_anti_dhcp() {
         ok "waagent 已关闭主机名覆写"
     fi
 
-    if [ "$has_dns_push" -eq 1 ]; then
+    if { has_array_item DOMAIN_PUSH_SOURCES "oci-metadata" || has_array_item HOST_PUSH_SOURCES "oci-metadata"; } && \
+       [ -f /etc/oci-hostname.conf ]; then
+        if patch_oci_hostname_conf /etc/oci-hostname.conf; then
+            ok "OCI 主机名与域名元数据覆写已禁用"
+        fi
+    fi
+
+    if [ "$do_resolv" -eq 1 ]; then
+        if has_array_item DOMAIN_PUSH_SOURCES "ifupdown" && patch_ifupdown_dns_domain; then
+            ok "ifupdown 已移除静态域搜索配置"
+        fi
+
         if [ "$RDNSSD_ACTIVE" -eq 1 ] && [ "$HAS_SYSTEMD" -eq 1 ]; then
             systemctl disable --now rdnssd >/dev/null 2>&1 || true
-            ok "已停用 rdnssd (IPv6 RA DNS)"
+            ok "已停用 rdnssd (IPv6 RA DNS/DNSSL)"
         fi
 
         if [ "$RESOLVCONF_ACTIVE" -eq 1 ] || [ -f /etc/resolvconf.conf ]; then
@@ -1556,19 +2062,18 @@ step_dns_and_anti_dhcp() {
             fi
         fi
 
-        if [ "$NM_ACTIVE" -eq 1 ] && [ -f /etc/NetworkManager/NetworkManager.conf ]; then
-            if patch_nm_dns_none; then
-                systemctl reload NetworkManager >/dev/null 2>&1 || true
-                ok "NetworkManager 已禁用写 resolv.conf"
-            fi
-        fi
-
-        if has_array_item DNS_PUSH_SOURCES "systemd-resolved"; then
+        if has_array_item DNS_PUSH_SOURCES "systemd-resolved" || has_array_item DOMAIN_PUSH_SOURCES "systemd-resolved"; then
+            local r_dns="" rf=""
+            r_dns="${DNS_ORDER[*]}"
             if [ -f /etc/systemd/resolved.conf ]; then
-                local r_dns=""
-                r_dns="${DNS_ORDER[*]}"
-                upsert_ini_section /etc/systemd/resolved.conf "[Resolve]" "DNS=${r_dns}" "FallbackDNS=" "MulticastDNS=no" >/dev/null 2>&1 || true
+                upsert_ini_section /etc/systemd/resolved.conf "[Resolve]" "DNS=${r_dns}" "FallbackDNS=" "Domains=" "MulticastDNS=no" >/dev/null 2>&1 || true
             fi
+            for rf in /etc/systemd/resolved.conf.d/*.conf; do
+                [ -f "$rf" ] || continue
+                if grep -qiE '^[[:space:]]*(DNS|FallbackDNS|Domains)[[:space:]]*=' "$rf" 2>/dev/null; then
+                    upsert_ini_section "$rf" "[Resolve]" "DNS=${r_dns}" "FallbackDNS=" "Domains=" "MulticastDNS=no" >/dev/null 2>&1 || true
+                fi
+            done
             if [ "$HAS_SYSTEMD" -eq 1 ] && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
                 systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
                 ok "已停用 systemd-resolved stub"
@@ -1577,16 +2082,27 @@ step_dns_and_anti_dhcp() {
 
         if write_static_resolv_conf; then
             if test_dns_resolution; then
-                ok "静态 DNS 已写入并验证可用 (${DNS_ORDER[*]})"
+                ok "静态 DNS 已锁定并清空搜索域 (${DNS_ORDER[*]})"
             else
                 warn "静态 DNS 已写入，当前暂未通过在线解析验证"
             fi
         else
-            ok "静态 DNS 文件已处于目标状态"
+            ok "静态 DNS 文件已处于纯净状态"
         fi
     else
-        ok "未检测到 DNS 下发，保持现有 /etc/resolv.conf 不变"
+        ok "未检测到 DNS 或域名下发，保持现有 /etc/resolv.conf 不变"
     fi
+
+    if [ "$NM_ACTIVE" -eq 1 ] && [ -f /etc/NetworkManager/NetworkManager.conf ]; then
+        local nm_m=""
+        nm_m="$(resolve_push_mode "NetworkManager")"
+        [ -z "$nm_m" ] && [ "$do_resolv" -eq 1 ] && nm_m="dns,domain"
+        if [ -n "$nm_m" ] && patch_nm_settings "$nm_m"; then
+            systemctl reload NetworkManager >/dev/null 2>&1 || true
+            ok "NetworkManager 已锁定 DNS、搜索域与主机名策略"
+        fi
+    fi
+    return 0
 }
 
 step_apt_dpkg_slimming() {
@@ -2033,14 +2549,16 @@ step_pkg_prune_and_upgrade() {
             -o Dpkg::Options::="--force-confold" || true
     fi
 
-    if [ "${#DNS_PUSH_SOURCES[@]}" -gt 0 ] || [ ! -s /etc/resolv.conf ] || \
+    if [ "${#DNS_PUSH_SOURCES[@]}" -gt 0 ] || [ "${#DOMAIN_PUSH_SOURCES[@]}" -gt 0 ] || [ ! -s /etc/resolv.conf ] || \
        { [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf 2>/dev/null | grep -qE 'systemd/resolve|resolvconf'; }; then
-        if [ -L /etc/resolv.conf ] || [ ! -s /etc/resolv.conf ] || { [ -f /etc/resolv.conf ] && ! grep -qF "${DNS_ORDER[0]}" /etc/resolv.conf 2>/dev/null; }; then
+        if [ -L /etc/resolv.conf ] || [ ! -s /etc/resolv.conf ] || \
+           grep -qE '^[[:space:]]*(domain|search)[[:space:]]+' /etc/resolv.conf 2>/dev/null || \
+           { [ -f /etc/resolv.conf ] && ! grep -qF "${DNS_ORDER[0]}" /etc/resolv.conf 2>/dev/null; }; then
             if [ "$HAS_SYSTEMD" -eq 1 ] && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
                 systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
             fi
             if write_static_resolv_conf; then
-                ok "升级后已复核锁定静态 DNS"
+                ok "升级后已复核锁定静态 DNS 与纯净解析"
             fi
         fi
     fi
